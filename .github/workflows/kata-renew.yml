@@ -29,16 +29,25 @@ jobs:
         python-version: '3.12'
         cache: 'pip'
 
+    - name: Cache SeleniumBase assets
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cache/selenium
+          ~/.config/seleniumbase
+        key: ${{ runner.os }}-seleniumbase-${{ hashFiles('requirements.txt') }}
+
     - name: Install system dependencies
       run: |
-        sudo apt-get update
-        sudo apt-get install -y xvfb curl wget gzip
+        if ! command -v xvfb-run >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y xvfb curl wget gzip
+        fi
 
     - name: Install Python dependencies
       run: |
         python -m pip install --upgrade pip
         pip install -r requirements.txt
-        sbase install chromedriver || true
 
     - name: Run Renew Script
       env:

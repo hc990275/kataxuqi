@@ -19,6 +19,7 @@ import platform
 import subprocess
 import base64
 import yaml
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 import urllib.parse
 from urllib.parse import quote, urlparse
@@ -690,38 +691,46 @@ def _probe_delay(name: str) -> Optional[int]:
     return None
 
 
+def _probe_batch(names: List[str]) -> List[Tuple[str, int]]:
+    """Probe a batch concurrently; wall time is bounded by the slowest node."""
+    batch = list(dict.fromkeys(names))
+    if not batch:
+        return []
+    healthy: List[Tuple[str, int]] = []
+    with ThreadPoolExecutor(max_workers=min(10, len(batch))) as pool:
+        futures = {pool.submit(_probe_delay, n): n for n in batch}
+        for fut in as_completed(futures):
+            try:
+                delay = fut.result()
+            except Exception:
+                delay = None
+            if delay is not None:
+                healthy.append((futures[fut], delay))
+    healthy.sort(key=lambda x: x[1])
+    return healthy
+
+
 def _test_proxies(names: List[str], needed: int = 1) -> List[str]:
-    """按账号数取等量可用代理：住宅优先，取够即停，不足再测其他类型。"""
+    """按账号数取等量可用代理：住宅优先（并行探测），不足再并行测其他类型。"""
     if not names:
         return []
     needed = max(1, int(needed or 1))
     residential = [n for n in names if _is_residential(n)]
     others = [n for n in names if not _is_residential(n)]
     cap = max(PROXY_TEST_LIMIT, needed)
-    print(f"\n[代理池] 需 {needed} 个可用代理；住宅 {len(residential)} 个 / 其他 {len(others)} 个，优先测住宅（每类上限 {cap}）...", flush=True)
+    print(f"\n[代理池] 需 {needed} 个可用代理；住宅 {len(residential)} 个 / 其他 {len(others)} 个，优先并行测住宅（每类上限 {cap}）...", flush=True)
 
-    healthy: List[Tuple[str, int]] = []
-    for name in residential[:cap]:
-        delay = _probe_delay(name)
-        if delay is not None:
-            healthy.append((name, delay))
-            if len(healthy) >= needed:
-                break
+    res_healthy = _probe_batch(residential[:cap])
+    res_count = len(res_healthy)
+    other_healthy: List[Tuple[str, int]] = []
+    if res_count < needed and others:
+        print(f"[代理池] 住宅可用 {res_count} 个，不足 {needed} 个，并行测其他类型...", flush=True)
+        other_healthy = _probe_batch(others[:cap])
 
-    res_count = len(healthy)
-    if len(healthy) < needed and others:
-        print(f"[代理池] 住宅可用 {res_count} 个，不足 {needed} 个，继续测其他类型...", flush=True)
-        for name in others[:cap]:
-            delay = _probe_delay(name)
-            if delay is not None:
-                healthy.append((name, delay))
-                if len(healthy) >= needed:
-                    break
-
-    healthy.sort(key=lambda x: x[1])
-    result = [n for n, _ in healthy]
-    other_count = len(result) - res_count
-    print(f"[代理池] 🏁 探测完成：住宅 {res_count} 个 / 其他 {other_count} 个，共 {len(result)} 个（目标 {needed} 个）\n", flush=True)
+    all_healthy = (res_healthy + other_healthy)[:needed]
+    result = [n for n, _ in all_healthy]
+    other_count = len(result) - min(res_count, len(result))
+    print(f"[代理池] 🏁 探测完成：住宅 {min(res_count, len(result))} 个 / 其他 {other_count} 个，共 {len(result)} 个（目标 {needed} 个）\n", flush=True)
     if not result:
         print("[代理池] ⚠️ 探测上限内无可用节点，降级直连\n", flush=True)
     return result
