@@ -20,6 +20,7 @@ import subprocess
 import base64
 import yaml
 from datetime import datetime, timezone, timedelta
+import urllib.parse
 from urllib.parse import quote, urlparse
 from typing import List, Dict, Optional, Tuple
 
