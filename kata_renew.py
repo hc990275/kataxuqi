@@ -640,7 +640,7 @@ def _get_proxy_names() -> List[str]:
     return []
 
 
-PROXY_TEST_LIMIT = 10  # 住宅与其他节点各最多探测这么多个，找到可用立即停止
+PROXY_TEST_LIMIT = 10  # 住宅/其他节点每类探测上限，取够账号数即停
 
 
 def _is_residential(name: str) -> bool:
@@ -664,33 +664,41 @@ def _probe_delay(name: str) -> Optional[int]:
     return None
 
 
-def _test_proxies(names: List[str]) -> List[str]:
-    """住宅节点优先；测到可用即停，不全量探测，避免几百个节点空耗时间。"""
+def _test_proxies(names: List[str], needed: int = 1) -> List[str]:
+    """按账号数取等量可用代理：住宅优先，取够即停，不足再测其他类型。"""
     if not names:
         return []
+    needed = max(1, int(needed or 1))
     residential = [n for n in names if _is_residential(n)]
     others = [n for n in names if not _is_residential(n)]
-    print(f"\n[代理池] 住宅 {len(residential)} 个 / 其他 {len(others)} 个，优先测住宅（上限 {PROXY_TEST_LIMIT}）...", flush=True)
+    cap = max(PROXY_TEST_LIMIT, needed)
+    print(f"\n[代理池] 需 {needed} 个可用代理；住宅 {len(residential)} 个 / 其他 {len(others)} 个，优先测住宅（每类上限 {cap}）...", flush=True)
 
-    for name in residential[:PROXY_TEST_LIMIT]:
+    healthy: List[Tuple[str, int]] = []
+    for name in residential[:cap]:
         delay = _probe_delay(name)
         if delay is not None:
-            print(f"[代理池] 🏁 住宅可用：{name} ({delay}ms)，跳过其余节点\n", flush=True)
-            return [name]
+            healthy.append((name, delay))
+            if len(healthy) >= needed:
+                break
 
-    if not others:
-        print("[代理池] ⚠️ 住宅不可用且无其他节点，降级直连\n", flush=True)
-        return []
+    res_count = len(healthy)
+    if len(healthy) < needed and others:
+        print(f"[代理池] 住宅可用 {res_count} 个，不足 {needed} 个，继续测其他类型...", flush=True)
+        for name in others[:cap]:
+            delay = _probe_delay(name)
+            if delay is not None:
+                healthy.append((name, delay))
+                if len(healthy) >= needed:
+                    break
 
-    print("[代理池] 住宅均不可用，测试其他节点（找到可用即停）...", flush=True)
-    for name in others[:PROXY_TEST_LIMIT]:
-        delay = _probe_delay(name)
-        if delay is not None:
-            print(f"[代理池] 🏁 选中其他节点：{name} ({delay}ms)，跳过其余节点\n", flush=True)
-            return [name]
-
-    print("[代理池] ⚠️ 探测上限内无可用节点，降级直连\n", flush=True)
-    return []
+    healthy.sort(key=lambda x: x[1])
+    result = [n for n, _ in healthy]
+    other_count = len(result) - res_count
+    print(f"[代理池] 🏁 探测完成：住宅 {res_count} 个 / 其他 {other_count} 个，共 {len(result)} 个（目标 {needed} 个）\n", flush=True)
+    if not result:
+        print("[代理池] ⚠️ 探测上限内无可用节点，降级直连\n", flush=True)
+    return result
 
 
 def switch_proxy(name: str) -> bool:
@@ -703,7 +711,7 @@ def switch_proxy(name: str) -> bool:
         return False
 
 
-def setup_proxy_pool(proxy_source: str) -> List[str]:
+def setup_proxy_pool(proxy_source: str, needed: int = 1) -> List[str]:
     if not proxy_source:
         return []
     mpath = _download_mihomo()
@@ -743,7 +751,7 @@ def setup_proxy_pool(proxy_source: str) -> List[str]:
             if not _start_mihomo():
                 return []
             names = _get_proxy_names()
-            return _test_proxies(names) if names else []
+            return _test_proxies(names, needed) if names else []
 
         print("[智能代理] 识别为 Clash/Mihomo 订阅链接，以 Provider 模式挂载...")
         with open("config.yaml", "w", encoding="utf-8") as f:
@@ -756,7 +764,7 @@ def setup_proxy_pool(proxy_source: str) -> List[str]:
         except Exception:
             pass
         names = _get_proxy_names()
-        return _test_proxies(names) if names else []
+        return _test_proxies(names, needed) if names else []
 
     nodes = []
     if raw_content:
@@ -776,7 +784,7 @@ def setup_proxy_pool(proxy_source: str) -> List[str]:
         if not _start_mihomo():
             return []
         names = _get_proxy_names()
-        return _test_proxies(names) if names else []
+        return _test_proxies(names, needed) if names else []
 
     print("[智能代理] ⚠️ 未能识别有效节点，降级直连")
     return []
@@ -1215,7 +1223,7 @@ def main():
     proxy_pool: List[str] = []
     proxy_index: int = 0
     if PROXY_SOURCE:
-        proxy_pool = setup_proxy_pool(PROXY_SOURCE)
+        proxy_pool = setup_proxy_pool(PROXY_SOURCE, needed=len(accounts))
         if proxy_pool:
             print(f"[代理池] 🚀 健康节点池就绪 (共 {len(proxy_pool)} 个有效节点)，账号轮换！")
         else:
@@ -1327,7 +1335,7 @@ def main():
         f"✅ 续期成功: <b>{success_count}</b> 个\n"
         f"🔄 校正跳过: <b>{skipped_count}</b> 个\n"
         f"❌ 执行失败: <b>{failed_count}</b> 个\n"
-        f"⏰ 执行时间: <code>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</code>"
+        f"⏰ 执行时间: <code>{get_beijing_now_date().strftime('%Y-%m-%d %H:%M:%S')}</code> (北京时间)"
     )
     if failed_list:
         summary_msg += f"\n⚠️ 失败账号: <code>{', '.join([mask_username(u) for u in failed_list])}</code>"
