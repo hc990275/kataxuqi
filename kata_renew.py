@@ -460,12 +460,14 @@ rules:
 """
 
 
-def _build_config_clash_proxies(proxies: List[Dict]) -> str:
+def _build_config_clash_proxies(proxies: List[Dict], groups: Optional[List[Dict]] = None) -> str:
     """Inline a full Clash config's proxies instead of wrapping the URL in a provider.
 
     Mihomo folds a complete Clash config fetched via proxy-providers into a single
-    ``COMPATIBLE`` node, which is not a usable exit. Writing the proxies directly
-    keeps every VLESS field (uuid/network/servername/path/...) intact.
+    ``COMPATIBLE`` node, which is not a usable exit. Writing proxies directly keeps
+    every field intact. The subscription's own proxy-groups must be kept too:
+    nodes can reference them via ``dialer-proxy``, otherwise config validation
+    fails with ``dialer-proxy [...] not found``.
     """
     clean, names = [], []
     for p in proxies or []:
@@ -481,8 +483,10 @@ def _build_config_clash_proxies(proxies: List[Dict]) -> str:
         clean.append(p)
         names.append(name)
     proxies_yaml = yaml.safe_dump({"proxies": clean}, allow_unicode=True, sort_keys=False)
-    group_yaml = "proxy-groups:\n  - name: MyGroup\n    type: select\n    proxies:\n"
-    group_yaml += "".join(f'      - "{n}"\n' for n in names)
+    all_groups = [g for g in (groups or [])
+                  if isinstance(g, dict) and str(g.get("name") or "").strip() != "MyGroup"]
+    all_groups.append({"name": "MyGroup", "type": "select", "proxies": names})
+    groups_yaml = yaml.safe_dump({"proxy-groups": all_groups}, allow_unicode=True, sort_keys=False)
     return f"""mixed-port: {MIHOMO_PORT}
 allow-lan: false
 mode: rule
@@ -490,7 +494,7 @@ log-level: info
 external-controller: 127.0.0.1:9090
 
 {proxies_yaml}
-{group_yaml}
+{groups_yaml}
 rules:
   - MATCH,MyGroup
 """
@@ -706,7 +710,7 @@ def setup_proxy_pool(proxy_source: str) -> List[str]:
         if clash_proxies:
             print(f"[智能代理] 完整 Clash 配置，内联 {len(clash_proxies)} 个真实节点（避免 Compatible 折叠）...")
             with open("config.yaml", "w", encoding="utf-8") as f:
-                f.write(_build_config_clash_proxies(clash_proxies))
+                f.write(_build_config_clash_proxies(clash_proxies, parsed.get("proxy-groups")))
             if not _start_mihomo():
                 return []
             names = _get_proxy_names()
