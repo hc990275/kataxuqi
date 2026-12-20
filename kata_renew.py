@@ -1361,7 +1361,7 @@ def main():
         f"✅ 续期成功: <b>{success_count}</b> 个\n"
         f"🔄 校正跳过: <b>{skipped_count}</b> 个\n"
         f"❌ 执行失败: <b>{failed_count}</b> 个\n"
-        f"⏰ 执行时间: <code>{get_beijing_now_date().strftime('%Y-%m-%d %H:%M:%S')}</code> (北京时间)"
+        f"⏰ 执行时间: <code>{get_beijing_now_date().strftime('%Y-%m-%d %H:%M:%S')}</code>"
     )
     if failed_list:
         summary_msg += f"\n⚠️ 失败账号: <code>{', '.join([mask_username(u) for u in failed_list])}</code>"
