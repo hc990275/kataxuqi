@@ -79,7 +79,7 @@ RENEW_DATES_FILE = os.path.join(os.getcwd(), "renew_dates.json")
 _IS_MIHOMO_ENABLED = False
 MIHOMO_API         = "http://127.0.0.1:9090"
 MIHOMO_PORT        = 7890
-MIHOMO_VERSION     = "v1.18.9"
+MIHOMO_VERSION     = "v1.19.35"
 MIHOMO_BIN         = os.path.join(os.getcwd(), "mihomo" if sys.platform != "win32" else "mihomo.exe")
 
 # ============================================================
@@ -473,7 +473,10 @@ def _build_config_clash_proxies(proxies: List[Dict]) -> str:
             continue
         name = str(p.get("name") or "").strip()
         server = str(p.get("server") or "").strip()
-        if not name or not server:
+        endpoint = str(p.get("endpoint") or "").strip()
+        peers = p.get("peers")
+        # WireGuard nodes carry `peers`/`ip` instead of a plain `server`.
+        if not name or not (server or endpoint or peers):
             continue
         clean.append(p)
         names.append(name)
