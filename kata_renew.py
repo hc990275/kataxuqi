@@ -80,7 +80,8 @@ RENEW_DATES_FILE = os.path.join(os.getcwd(), "renew_dates.json")
 _IS_MIHOMO_ENABLED = False
 MIHOMO_API         = "http://127.0.0.1:9090"
 MIHOMO_PORT        = 7890
-MIHOMO_VERSION     = "v1.19.35"
+MIHOMO_VERSION     = "v1.19.35"  # 回退版本；实际下载前尝试解析 GitHub 最新版
+_MIHOMO_VERSION_RESOLVED = False
 MIHOMO_BIN         = os.path.join(os.getcwd(), "mihomo" if sys.platform != "win32" else "mihomo.exe")
 
 # ============================================================
@@ -393,7 +394,29 @@ def _mihomo_arch() -> str:
     return mapping.get(machine, machine)
 
 
+def _ensure_mihomo_version() -> None:
+    """Resolve the latest mihomo release tag; fall back to the pinned version on failure."""
+    global MIHOMO_VERSION, _MIHOMO_VERSION_RESOLVED
+    if _MIHOMO_VERSION_RESOLVED:
+        return
+    _MIHOMO_VERSION_RESOLVED = True
+    try:
+        res = requests.get(
+            "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest",
+            timeout=10,
+        )
+        tag = str((res.json().get("tag_name") or "")).strip()
+        if re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+            MIHOMO_VERSION = tag
+            print(f"[代理池] 已获取 mihomo 最新版: {tag}")
+        else:
+            print(f"[代理池] 最新版响应异常，使用 {MIHOMO_VERSION}")
+    except Exception as e:
+        print(f"[代理池] 获取 mihomo 最新版失败 ({type(e).__name__})，使用 {MIHOMO_VERSION}")
+
+
 def _download_mihomo() -> Optional[str]:
+    _ensure_mihomo_version()
     if os.path.exists(MIHOMO_BIN):
         print(f"[代理池] 检测到现有 Mihomo: {MIHOMO_BIN}")
         return MIHOMO_BIN
@@ -403,7 +426,8 @@ def _download_mihomo() -> Optional[str]:
         zip_url = f"https://github.com/MetaCubeX/mihomo/releases/download/{MIHOMO_VERSION}/mihomo-windows-amd64-{MIHOMO_VERSION}.zip"
         try:
             import zipfile
-            subprocess.run(["curl", "-L", "-o", "mihomo.zip", zip_url], check=True, timeout=120)
+            subprocess.run(["curl", "-fsSL", "--retry", "3", "--retry-all-errors", "--retry-delay", "2",
+                            "-o", "mihomo.zip", zip_url], check=True, timeout=180)
             with zipfile.ZipFile("mihomo.zip", "r") as z:
                 for fname in z.namelist():
                     if fname.endswith(".exe"):
@@ -420,7 +444,8 @@ def _download_mihomo() -> Optional[str]:
         gz_url = f"https://github.com/MetaCubeX/mihomo/releases/download/{MIHOMO_VERSION}/mihomo-linux-{arch}-{MIHOMO_VERSION}.gz"
         print(f"[代理池] 当前架构 {platform.machine()} → mihomo-{arch}")
         try:
-            subprocess.run(["curl", "-L", "-o", "mihomo.gz", gz_url], check=True, timeout=120)
+            subprocess.run(["curl", "-fsSL", "--retry", "3", "--retry-all-errors", "--retry-delay", "2",
+                            "-o", "mihomo.gz", gz_url], check=True, timeout=180)
             subprocess.run(["gzip", "-d", "mihomo.gz"], check=True, timeout=30)
             subprocess.run(["chmod", "+x", MIHOMO_BIN], check=True)
             print("[代理池] Linux 版 Mihomo 安装就绪")
