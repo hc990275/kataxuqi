@@ -640,28 +640,57 @@ def _get_proxy_names() -> List[str]:
     return []
 
 
-def _test_proxies(names: List[str]) -> List[str]:
-    print(f"\n[代理池] 对 {len(names)} 个节点进行延迟测速...")
-    healthy_with_delay = []
-    for name in names:
-        try:
-            res = requests.get(
-                f"{MIHOMO_API}/proxies/{quote(name, safe='')}/delay?timeout=3500&url=http://www.gstatic.com/generate_204",
-                timeout=4.5
-            )
-            delay = res.json().get("delay")
-            if isinstance(delay, (int, float)):
-                print(f"   ✅ {name:<35} {delay}ms")
-                healthy_with_delay.append((name, int(delay)))
-                continue
-        except Exception:
-            pass
-        print(f"   ❌ {name}")
+PROXY_TEST_LIMIT = 10  # 住宅与其他节点各最多探测这么多个，找到可用立即停止
 
-    healthy_with_delay.sort(key=lambda x: x[1])
-    healthy = [n for n, _ in healthy_with_delay]
-    print(f"[代理池] 🏁 测速完成: 存活 {len(healthy)} 个 / 失效 {len(names) - len(healthy)} 个\n")
-    return healthy
+
+def _is_residential(name: str) -> bool:
+    low = str(name or "").lower()
+    return any(h in low for h in ("住宅", "residential", "home"))
+
+
+def _probe_delay(name: str) -> Optional[int]:
+    try:
+        res = requests.get(
+            f"{MIHOMO_API}/proxies/{quote(name, safe='')}/delay?timeout=3500&url=http://www.gstatic.com/generate_204",
+            timeout=4.5
+        )
+        delay = res.json().get("delay")
+        if isinstance(delay, (int, float)):
+            print(f"   ✅ {name:<35} {delay}ms", flush=True)
+            return int(delay)
+    except Exception:
+        pass
+    print(f"   ❌ {name}", flush=True)
+    return None
+
+
+def _test_proxies(names: List[str]) -> List[str]:
+    """住宅节点优先；测到可用即停，不全量探测，避免几百个节点空耗时间。"""
+    if not names:
+        return []
+    residential = [n for n in names if _is_residential(n)]
+    others = [n for n in names if not _is_residential(n)]
+    print(f"\n[代理池] 住宅 {len(residential)} 个 / 其他 {len(others)} 个，优先测住宅（上限 {PROXY_TEST_LIMIT}）...", flush=True)
+
+    for name in residential[:PROXY_TEST_LIMIT]:
+        delay = _probe_delay(name)
+        if delay is not None:
+            print(f"[代理池] 🏁 住宅可用：{name} ({delay}ms)，跳过其余节点\n", flush=True)
+            return [name]
+
+    if not others:
+        print("[代理池] ⚠️ 住宅不可用且无其他节点，降级直连\n", flush=True)
+        return []
+
+    print("[代理池] 住宅均不可用，测试其他节点（找到可用即停）...", flush=True)
+    for name in others[:PROXY_TEST_LIMIT]:
+        delay = _probe_delay(name)
+        if delay is not None:
+            print(f"[代理池] 🏁 选中其他节点：{name} ({delay}ms)，跳过其余节点\n", flush=True)
+            return [name]
+
+    print("[代理池] ⚠️ 探测上限内无可用节点，降级直连\n", flush=True)
+    return []
 
 
 def switch_proxy(name: str) -> bool:
