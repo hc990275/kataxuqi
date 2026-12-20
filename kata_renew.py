@@ -15,6 +15,7 @@ import time
 import json
 import re
 import random
+import platform
 import subprocess
 import base64
 from datetime import datetime, timezone, timedelta
@@ -373,6 +374,23 @@ def get_accounts() -> List[Dict[str, str]]:
 # ============================================================
 #  6. Mihomo 智能代理池引擎
 # ============================================================
+def _mihomo_arch() -> str:
+    """Map platform.machine() to the arch token used by mihomo release assets."""
+    machine = platform.machine().strip().lower()
+    mapping = {
+        "x86_64": "amd64",
+        "amd64": "amd64",
+        "aarch64": "arm64",
+        "arm64": "arm64",
+        "armv7l": "armv7",
+        "armv6l": "armv6",
+        "armv5tel": "armv5",
+        "i386": "386",
+        "i686": "386",
+    }
+    return mapping.get(machine, machine)
+
+
 def _download_mihomo() -> Optional[str]:
     if os.path.exists(MIHOMO_BIN):
         print(f"[代理池] 检测到现有 Mihomo: {MIHOMO_BIN}")
@@ -396,7 +414,9 @@ def _download_mihomo() -> Optional[str]:
             print(f"[代理池] 下载失败: {e}")
             return None
     else:
-        gz_url = f"https://github.com/MetaCubeX/mihomo/releases/download/{MIHOMO_VERSION}/mihomo-linux-amd64-{MIHOMO_VERSION}.gz"
+        arch = _mihomo_arch()
+        gz_url = f"https://github.com/MetaCubeX/mihomo/releases/download/{MIHOMO_VERSION}/mihomo-linux-{arch}-{MIHOMO_VERSION}.gz"
+        print(f"[代理池] 当前架构 {platform.machine()} → mihomo-{arch}")
         try:
             subprocess.run(["curl", "-L", "-o", "mihomo.gz", gz_url], check=True, timeout=120)
             subprocess.run(["gzip", "-d", "mihomo.gz"], check=True, timeout=30)
