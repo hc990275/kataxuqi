@@ -18,6 +18,7 @@ import random
 import platform
 import subprocess
 import base64
+import yaml
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote, urlparse
 from typing import List, Dict, Optional, Tuple
@@ -459,6 +460,39 @@ rules:
 """
 
 
+def _build_config_clash_proxies(proxies: List[Dict]) -> str:
+    """Inline a full Clash config's proxies instead of wrapping the URL in a provider.
+
+    Mihomo folds a complete Clash config fetched via proxy-providers into a single
+    ``COMPATIBLE`` node, which is not a usable exit. Writing the proxies directly
+    keeps every VLESS field (uuid/network/servername/path/...) intact.
+    """
+    clean, names = [], []
+    for p in proxies or []:
+        if not isinstance(p, dict):
+            continue
+        name = str(p.get("name") or "").strip()
+        server = str(p.get("server") or "").strip()
+        if not name or not server:
+            continue
+        clean.append(p)
+        names.append(name)
+    proxies_yaml = yaml.safe_dump({"proxies": clean}, allow_unicode=True, sort_keys=False)
+    group_yaml = "proxy-groups:\n  - name: MyGroup\n    type: select\n    proxies:\n"
+    group_yaml += "".join(f'      - "{n}"\n' for n in names)
+    return f"""mixed-port: {MIHOMO_PORT}
+allow-lan: false
+mode: rule
+log-level: info
+external-controller: 127.0.0.1:9090
+
+{proxies_yaml}
+{group_yaml}
+rules:
+  - MATCH,MyGroup
+"""
+
+
 def _parse_s5_text(raw: str) -> List[Dict]:
     lines = raw.splitlines()
     proxies: List[Dict] = []
@@ -660,6 +694,21 @@ def setup_proxy_pool(proxy_source: str) -> List[str]:
         raw_content = proxy_source
 
     if is_clash_yaml and is_url:
+        parsed = None
+        try:
+            parsed = yaml.safe_load(raw_content)
+        except Exception as e:
+            print(f"[智能代理] YAML 解析失败: {e}")
+        clash_proxies = parsed.get("proxies") if isinstance(parsed, dict) else None
+        if clash_proxies:
+            print(f"[智能代理] 完整 Clash 配置，内联 {len(clash_proxies)} 个真实节点（避免 Compatible 折叠）...")
+            with open("config.yaml", "w", encoding="utf-8") as f:
+                f.write(_build_config_clash_proxies(clash_proxies))
+            if not _start_mihomo():
+                return []
+            names = _get_proxy_names()
+            return _test_proxies(names) if names else []
+
         print("[智能代理] 识别为 Clash/Mihomo 订阅链接，以 Provider 模式挂载...")
         with open("config.yaml", "w", encoding="utf-8") as f:
             f.write(_build_config_subscription(proxy_source))
