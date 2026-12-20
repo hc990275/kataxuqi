@@ -1,4 +1,6 @@
-name: "@s5gydl kata 自动续期任务"
+# kataxuqi: KataBump 容器 GitHub 工作流续期脚本
+# 账号凭据只通过 Repository Secrets 注入，禁止写入仓库文件
+name: "kataxuqi · Kata 容器自动续期任务"
 
 on:
   schedule:
@@ -6,12 +8,18 @@ on:
     - cron: '0 1 * * *'
   workflow_dispatch: # 允许手动触发
 
+# 防止定时与手动触发并发导致重复续期
+concurrency:
+  group: kataxuqi-renew
+  cancel-in-progress: false
+
 jobs:
   renew:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: write
-    
+
     steps:
     - uses: actions/checkout@v4
 
