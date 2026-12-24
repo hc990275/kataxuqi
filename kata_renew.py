@@ -79,6 +79,7 @@ RENEW_DATES_FILE = os.path.join(os.getcwd(), "renew_dates.json")
 #  2. Mihomo 代理池配置
 # ============================================================
 _IS_MIHOMO_ENABLED = False
+_MIHOMO_PROC = None
 MIHOMO_API         = "http://127.0.0.1:9090"
 MIHOMO_PORT        = 7890
 MIHOMO_VERSION     = "v1.19.35"  # 回退版本；实际下载前尝试解析 GitHub 最新版
@@ -637,8 +638,25 @@ proxies:
     return yaml
 
 
+def _stop_mihomo() -> None:
+    global _MIHOMO_PROC, _IS_MIHOMO_ENABLED
+    proc = _MIHOMO_PROC
+    _MIHOMO_PROC = None
+    _IS_MIHOMO_ENABLED = False
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 def _start_mihomo() -> bool:
-    global _IS_MIHOMO_ENABLED
+    global _IS_MIHOMO_ENABLED, _MIHOMO_PROC
+    _stop_mihomo()
     try:
         subprocess.run([MIHOMO_BIN, "-d", os.getcwd(), "-f", "config.yaml", "-t"], capture_output=True, check=True, timeout=10)
     except Exception as e:
@@ -646,7 +664,7 @@ def _start_mihomo() -> bool:
         return False
 
     with open("mihomo.log", "w", encoding="utf-8") as log:
-        subprocess.Popen([MIHOMO_BIN, "-d", os.getcwd(), "-f", "config.yaml"], stdout=log, stderr=log)
+        _MIHOMO_PROC = subprocess.Popen([MIHOMO_BIN, "-d", os.getcwd(), "-f", "config.yaml"], stdout=log, stderr=log)
     print("[代理池] Mihomo 进程已启动，等待 5 秒就绪...")
     time.sleep(5)
     _IS_MIHOMO_ENABLED = True
@@ -667,7 +685,8 @@ def _get_proxy_names() -> List[str]:
     return []
 
 
-PROXY_TEST_LIMIT = 10  # 住宅/其他节点每类探测上限，取够账号数即停
+PROXY_TEST_LIMIT = 10  # 每轮住宅节点探测上限，取够账号数即停
+PROXY_REFRESH_RETRIES = 3  # 住宅不足/不可用时重新拉取订阅并重测的最大次数
 
 
 def _is_residential(name: str) -> bool:
@@ -711,28 +730,21 @@ def _probe_batch(names: List[str]) -> List[Tuple[str, int]]:
 
 
 def _test_proxies(names: List[str], needed: int = 1) -> List[str]:
-    """按账号数取等量可用代理：住宅优先（并行探测），不足再并行测其他类型。"""
+    """仅用住宅节点：并行探测，取够账号数即停，绝不使用其他类型。"""
     if not names:
         return []
     needed = max(1, int(needed or 1))
     residential = [n for n in names if _is_residential(n)]
-    others = [n for n in names if not _is_residential(n)]
     cap = max(PROXY_TEST_LIMIT, needed)
-    print(f"\n[代理池] 需 {needed} 个可用代理；住宅 {len(residential)} 个 / 其他 {len(others)} 个，优先并行测住宅（每类上限 {cap}）...", flush=True)
-
-    res_healthy = _probe_batch(residential[:cap])
-    res_count = len(res_healthy)
-    other_healthy: List[Tuple[str, int]] = []
-    if res_count < needed and others:
-        print(f"[代理池] 住宅可用 {res_count} 个，不足 {needed} 个，并行测其他类型...", flush=True)
-        other_healthy = _probe_batch(others[:cap])
-
-    all_healthy = (res_healthy + other_healthy)[:needed]
-    result = [n for n, _ in all_healthy]
-    other_count = len(result) - min(res_count, len(result))
-    print(f"[代理池] 🏁 探测完成：住宅 {min(res_count, len(result))} 个 / 其他 {other_count} 个，共 {len(result)} 个（目标 {needed} 个）\n", flush=True)
+    print(f"\n[代理池] 仅住宅模式：需 {needed} 个可用住宅；候选住宅 {len(residential)} 个（本轮上限 {cap}）...", flush=True)
+    if not residential:
+        print("[代理池] ⚠️ 订阅中没有住宅节点\n", flush=True)
+        return []
+    healthy = _probe_batch(residential[:cap])[:needed]
+    result = [n for n, _ in healthy]
+    print(f"[代理池] 🏁 住宅探测完成：可用 {len(result)} 个（目标 {needed} 个）\n", flush=True)
     if not result:
-        print("[代理池] ⚠️ 探测上限内无可用节点，降级直连\n", flush=True)
+        print("[代理池] ⚠️ 本轮住宅均不可用\n", flush=True)
     return result
 
 
@@ -746,6 +758,14 @@ def switch_proxy(name: str) -> bool:
         return False
 
 
+def _refresh_url(url: str, attempt: int) -> str:
+    """Add a cache-busting query parameter on retries to force a fresh subscription pull."""
+    if attempt <= 0:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}_refresh={int(time.time())}-{attempt}"
+
+
 def setup_proxy_pool(proxy_source: str, needed: int = 1) -> List[str]:
     if not proxy_source:
         return []
@@ -753,6 +773,26 @@ def setup_proxy_pool(proxy_source: str, needed: int = 1) -> List[str]:
     if not mpath:
         return []
 
+    best: List[str] = []
+    needed = max(1, int(needed or 1))
+    for attempt in range(PROXY_REFRESH_RETRIES):
+        if attempt:
+            print(f"[代理池] 🔄 住宅不足，重新拉取订阅并重测 ({attempt}/{PROXY_REFRESH_RETRIES - 1})...", flush=True)
+            _stop_mihomo()
+            time.sleep(2)
+        pool = _setup_proxy_pool_once(_refresh_url(proxy_source, attempt), needed)
+        if len(pool) > len(best):
+            best = pool
+        if len(pool) >= needed:
+            return pool
+    if best:
+        print(f"[代理池] ⚠️ 重试结束，仅找到 {len(best)} 个可用住宅（目标 {needed} 个）\n", flush=True)
+    else:
+        print("[代理池] ⚠️ 住宅不可用，降级直连\n", flush=True)
+    return best
+
+
+def _setup_proxy_pool_once(proxy_source: str, needed: int = 1) -> List[str]:
     is_url = bool(re.match(r'^https?://', proxy_source, re.I))
     raw_content = ""
     is_clash_yaml = False
@@ -761,7 +801,8 @@ def setup_proxy_pool(proxy_source: str, needed: int = 1) -> List[str]:
     if is_url:
         try:
             res = requests.get(proxy_source, timeout=15, headers={
-                "User-Agent": f"clash-meta/{MIHOMO_VERSION} Mozilla/5.0"
+                "User-Agent": f"clash-meta/{MIHOMO_VERSION} Mozilla/5.0",
+                "Cache-Control": "no-cache",
             })
             raw_content = res.text
             if any(k in raw_content for k in ("proxies:", "proxy-providers:", "rules:")):
