@@ -686,8 +686,8 @@ def _get_proxy_names() -> List[str]:
 
 
 PROXY_TEST_LIMIT = 10  # 每轮住宅节点探测上限，取够账号数即停
-PROXY_REFRESH_RETRIES = 10  # 住宅不足时重新拉取订阅并重测的最大轮数（有界，防工作流挂死）
-PROXY_MIN_RESIDENTIAL = 3  # 至少保留 3 个可用住宅才执行续期
+# 住宅不足时不限重拉轮数，一直重拉订阅并重测并保留已连通住宅，直到凑够卡塔账号数；
+# 由 GitHub Actions 的 timeout-minutes 作为最终兜底。
 
 
 def _is_residential(name: str) -> bool:
@@ -774,20 +774,23 @@ def setup_proxy_pool(proxy_source: str, needed: int = 1) -> List[str]:
     if not mpath:
         return []
 
-    target = max(PROXY_MIN_RESIDENTIAL, int(needed or 1))
+    target = max(1, int(needed or 1))
     kept_proxies: Dict[str, Dict] = {}
     kept_delays: Dict[str, int] = {}
-    print(f"\n[代理池] 目标：累计保留 {target} 个可用住宅节点后才执行续期", flush=True)
+    print(f"\n[代理池] 目标：累计保留 {target} 个可用住宅节点（与卡塔账号数一致）后才执行续期", flush=True)
 
-    for attempt in range(PROXY_REFRESH_RETRIES):
+    attempt = 0
+    while True:
         if attempt:
-            print(f"[代理池] 🔄 已保留 {len(kept_proxies)}/{target} 个可用住宅，重新拉取订阅并重测 ({attempt}/{PROXY_REFRESH_RETRIES - 1})...", flush=True)
+            print(f"[代理池] 🔄 已保留 {len(kept_proxies)}/{target} 个可用住宅，重新拉取订阅并重测（第 {attempt} 次重拉）...", flush=True)
             _stop_mihomo()
             time.sleep(2)
         names, proxy_map, total_nodes = _setup_proxy_pool_once(
             _refresh_url(proxy_source, attempt), list(kept_proxies.values())
         )
+        attempt += 1
         if not names:
+            print("[代理池] ⚠️ 本轮未拿到节点，稍后重新拉取订阅...", flush=True)
             continue
         candidates = [n for n in names if _is_residential(n) and n not in kept_proxies]
         remaining = target - len(kept_proxies)
@@ -803,14 +806,6 @@ def setup_proxy_pool(proxy_source: str, needed: int = 1) -> List[str]:
             result = [n for n, _ in sorted(kept_delays.items(), key=lambda x: x[1])][:target]
             print(f"[代理池] 🏁 住宅就绪（{len(result)} 个），开始执行续期\n", flush=True)
             return result
-
-    if kept_proxies:
-        result = [n for n, _ in sorted(kept_delays.items(), key=lambda x: x[1])]
-        print(f"[代理池] ⚠️ 达最大重拉轮数，仅保留 {len(result)}/{target} 个可用住宅（目标未满足）\n", flush=True)
-    else:
-        print("[代理池] ⚠️ 住宅不可用，降级直连\n", flush=True)
-        result = []
-    return result
 
 
 def _setup_proxy_pool_once(
