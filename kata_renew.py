@@ -686,7 +686,8 @@ def _get_proxy_names() -> List[str]:
 
 
 PROXY_TEST_LIMIT = 10  # 每轮住宅节点探测上限，取够账号数即停
-PROXY_REFRESH_RETRIES = 3  # 住宅不足/不可用时重新拉取订阅并重测的最大次数
+PROXY_REFRESH_RETRIES = 10  # 住宅不足时重新拉取订阅并重测的最大轮数（有界，防工作流挂死）
+PROXY_MIN_RESIDENTIAL = 3  # 至少保留 3 个可用住宅才执行续期
 
 
 def _is_residential(name: str) -> bool:
@@ -773,26 +774,53 @@ def setup_proxy_pool(proxy_source: str, needed: int = 1) -> List[str]:
     if not mpath:
         return []
 
-    best: List[str] = []
-    needed = max(1, int(needed or 1))
+    target = max(PROXY_MIN_RESIDENTIAL, int(needed or 1))
+    kept_proxies: Dict[str, Dict] = {}
+    kept_delays: Dict[str, int] = {}
+    print(f"\n[代理池] 目标：累计保留 {target} 个可用住宅节点后才执行续期", flush=True)
+
     for attempt in range(PROXY_REFRESH_RETRIES):
         if attempt:
-            print(f"[代理池] 🔄 住宅不足，重新拉取订阅并重测 ({attempt}/{PROXY_REFRESH_RETRIES - 1})...", flush=True)
+            print(f"[代理池] 🔄 已保留 {len(kept_proxies)}/{target} 个可用住宅，重新拉取订阅并重测 ({attempt}/{PROXY_REFRESH_RETRIES - 1})...", flush=True)
             _stop_mihomo()
             time.sleep(2)
-        pool = _setup_proxy_pool_once(_refresh_url(proxy_source, attempt), needed)
-        if len(pool) > len(best):
-            best = pool
-        if len(pool) >= needed:
-            return pool
-    if best:
-        print(f"[代理池] ⚠️ 重试结束，仅找到 {len(best)} 个可用住宅（目标 {needed} 个）\n", flush=True)
+        names, proxy_map, total_nodes = _setup_proxy_pool_once(
+            _refresh_url(proxy_source, attempt), list(kept_proxies.values())
+        )
+        if not names:
+            continue
+        candidates = [n for n in names if _is_residential(n) and n not in kept_proxies]
+        remaining = target - len(kept_proxies)
+        cap = max(PROXY_TEST_LIMIT, remaining)
+        print(f"[代理池] 本轮拉取 {total_nodes} 个节点；待探测住宅 {len(candidates)} 个（已保留 {len(kept_proxies)}/{target}，需再找 {remaining}）...", flush=True)
+        healthy = _probe_batch(candidates[:cap])[:remaining]
+        for name, delay in healthy:
+            if name in proxy_map:
+                kept_proxies[name] = proxy_map[name]
+                kept_delays[name] = delay
+        print(f"[代理池] 💾 累计保留可用住宅 {len(kept_proxies)}/{target}（本轮新增 {len(healthy)}）", flush=True)
+        if len(kept_proxies) >= target:
+            result = [n for n, _ in sorted(kept_delays.items(), key=lambda x: x[1])][:target]
+            print(f"[代理池] 🏁 住宅就绪（{len(result)} 个），开始执行续期\n", flush=True)
+            return result
+
+    if kept_proxies:
+        result = [n for n, _ in sorted(kept_delays.items(), key=lambda x: x[1])]
+        print(f"[代理池] ⚠️ 达最大重拉轮数，仅保留 {len(result)}/{target} 个可用住宅（目标未满足）\n", flush=True)
     else:
         print("[代理池] ⚠️ 住宅不可用，降级直连\n", flush=True)
-    return best
+        result = []
+    return result
 
 
-def _setup_proxy_pool_once(proxy_source: str, needed: int = 1) -> List[str]:
+def _setup_proxy_pool_once(
+    proxy_source: str, extra_proxies: Optional[List[Dict]] = None
+) -> Tuple[List[str], Dict[str, Dict], int]:
+    """Pull the subscription once, merge kept residential proxies, start mihomo.
+
+    Returns (exposed_node_names, residential_proxy_map, pulled_node_count).
+    """
+    extra = list(extra_proxies or [])
     is_url = bool(re.match(r'^https?://', proxy_source, re.I))
     raw_content = ""
     is_clash_yaml = False
@@ -821,26 +849,31 @@ def _setup_proxy_pool_once(proxy_source: str, needed: int = 1) -> List[str]:
             print(f"[智能代理] YAML 解析失败: {e}")
         clash_proxies = parsed.get("proxies") if isinstance(parsed, dict) else None
         if clash_proxies:
-            print(f"[智能代理] 完整 Clash 配置，内联 {len(clash_proxies)} 个真实节点（避免 Compatible 折叠）...")
+            res_map = {str(p.get("name") or "").strip(): p for p in clash_proxies
+                       if isinstance(p, dict) and p.get("name") and _is_residential(str(p.get("name")))}
+            print(f"[智能代理] 本轮拉取 {len(clash_proxies)} 个节点，其中住宅 {len(res_map)} 个（内联模式，保留已选住宅 {len(extra)} 个）...")
+            names_set = {str(p.get("name") or "").strip() for p in clash_proxies if isinstance(p, dict)}
+            merged = list(clash_proxies) + [p for p in extra if str(p.get("name") or "").strip() not in names_set]
             with open("config.yaml", "w", encoding="utf-8") as f:
-                f.write(_build_config_clash_proxies(clash_proxies, parsed.get("proxy-groups")))
+                f.write(_build_config_clash_proxies(merged, parsed.get("proxy-groups")))
             if not _start_mihomo():
-                return []
-            names = _get_proxy_names()
-            return _test_proxies(names, needed) if names else []
+                return [], {}, 0
+            return _get_proxy_names(), res_map, len(clash_proxies)
 
         print("[智能代理] 识别为 Clash/Mihomo 订阅链接，以 Provider 模式挂载...")
         with open("config.yaml", "w", encoding="utf-8") as f:
             f.write(_build_config_subscription(proxy_source))
         if not _start_mihomo():
-            return []
+            return [], {}, 0
         try:
             requests.put(f"{MIHOMO_API}/providers/proxies/sub1", timeout=10)
             time.sleep(2)
         except Exception:
             pass
         names = _get_proxy_names()
-        return _test_proxies(names, needed) if names else []
+        res_map = {n: {} for n in names if _is_residential(n)}
+        print(f"[智能代理] Provider 模式暴露 {len(names)} 个节点，其中住宅 {len(res_map)} 个")
+        return names, res_map, len(names)
 
     nodes = []
     if raw_content:
@@ -854,16 +887,19 @@ def _setup_proxy_pool_once(proxy_source: str, needed: int = 1) -> List[str]:
         nodes = _parse_s5_text(raw_content)
 
     if nodes:
-        print(f"[智能代理] 解析出 {len(nodes)} 个节点，内联 proxies 模式启动...")
+        res_map = {str(p.get("name") or "").strip(): p for p in nodes
+                   if isinstance(p, dict) and p.get("name") and _is_residential(str(p.get("name")))}
+        print(f"[智能代理] 解析出 {len(nodes)} 个节点，其中住宅 {len(res_map)} 个，内联 proxies 模式启动...")
+        names_set = {str(p.get("name") or "").strip() for p in nodes}
+        merged = nodes + [p for p in extra if str(p.get("name") or "").strip() not in names_set]
         with open("config.yaml", "w", encoding="utf-8") as f:
-            f.write(_build_config_nodes(nodes))
+            f.write(_build_config_nodes(merged))
         if not _start_mihomo():
-            return []
-        names = _get_proxy_names()
-        return _test_proxies(names, needed) if names else []
+            return [], {}, 0
+        return _get_proxy_names(), res_map, len(nodes)
 
     print("[智能代理] ⚠️ 未能识别有效节点，降级直连")
-    return []
+    return [], {}, 0
 
 
 # ============================================================
