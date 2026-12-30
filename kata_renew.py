@@ -1223,15 +1223,17 @@ def _page_screenshot(sb, safe_file, suffix):
 def _check_and_renew(sb, server_id, safe_file, result):
     if server_id:
         sb.driver.get(SERVER_URL_TPL.format(server_id=server_id))
+        # UC 重连或导航后 sb.driver 可能已更换，每次使用前重新获取。
+        driver = sb.driver
+        server_url = driver.current_url.split('#')[0]
+        if urllib.parse.parse_qs(urlparse(server_url).query).get('id') != [server_id]:
+            raise PageError('当前页面不是指定的服务器（服务器可能已删除或不存在）')
+        body_text = english_page(driver, details=True)
     else:
         english_page(sb.driver, details=False).click()
-
-    # UC 重连或导航后 sb.driver 可能已更换，每次使用前重新获取。
-    driver = sb.driver
-    body_text = english_page(driver, details=True)
-    server_url = driver.current_url.split('#')[0]
-    if server_id and urllib.parse.parse_qs(urlparse(server_url).query).get('id') != [server_id]:
-        raise PageError('当前页面与指定的服务器不一致')
+        driver = sb.driver
+        body_text = english_page(driver, details=True)
+        server_url = driver.current_url.split('#')[0]
     before = read_expiry(body_text)
     if before is None:
         raise PageError('无法确定唯一有效的 Expiry 到期日，未提交续期')

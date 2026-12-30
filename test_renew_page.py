@@ -118,7 +118,7 @@ class ServerPageTests(unittest.TestCase):
     def test_ambiguous_or_wrong_server(self):
         self.controls['a'] = [element('See'), element('See')]
         self.assertIn('serverId', self.check('')['reason'])
-        self.assertIn('不一致', self.check('43')['reason'])
+        self.assertIn('不是指定', self.check('43')['reason'])
         self.main.click.assert_not_called()
 
     def test_skip_before_renewal_window(self):
@@ -140,6 +140,14 @@ class ServerPageTests(unittest.TestCase):
         self.assertEqual(app.read_expiry('Expiry 2 January'), date(2027, 1, 2))
         self.assertEqual(app.read_expiry('Expiry: January 2, 2027'), date(2027, 1, 2))
         self.assertEqual(app.read_expiry('Expiry: 2 January, 2027'), date(2027, 1, 2))
+
+    def test_deleted_server_redirect_is_reported(self):
+        self.driver.get.side_effect = lambda url: setattr(
+            self.driver, 'current_url', 'https://dashboard.katabump.com/dashboard')
+        result = self.check()
+        self.assertFalse(result['success'])
+        self.assertIn('不是指定', result['reason'])
+        self.main.click.assert_not_called()
 
     def test_disabled_or_duplicate_main_button(self):
         self.main.is_enabled.return_value = False
