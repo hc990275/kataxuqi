@@ -1037,7 +1037,10 @@ def handle_turnstile(sb, timeout: int = 40) -> bool:
 def handle_altcha_in_modal(sb, timeout: int = 15) -> bool:
     """如果弹窗中存在 ALTCHA 验证组件，自动点击并等待 PoW 哈希计算"""
     try:
-        has_altcha = sb.execute_script("return !!document.querySelector('altcha-widget');")
+        has_altcha = sb.execute_script("""
+            var m = document.querySelector('.modal-content, [role="dialog"], dialog[open]');
+            return !!(m && m.querySelector('altcha-widget'));
+        """)
         if not has_altcha:
             return True
         print("[ALTCHA] 模态框中检测到 ALTCHA 组件，正在触发验证...")
@@ -1051,8 +1054,9 @@ def handle_altcha_in_modal(sb, timeout: int = 15) -> bool:
         start = time.time()
         while time.time() - start < timeout:
             solved = sb.execute_script("""
-                var w = document.querySelector('altcha-widget');
-                var inp = document.querySelector('input[name="altcha"]');
+                var m = document.querySelector('.modal-content, [role="dialog"], dialog[open]');
+                var w = m ? m.querySelector('altcha-widget') : null;
+                var inp = m ? m.querySelector('input[name="altcha"]') : null;
                 var state = w ? (w.state || w.getAttribute('state') || '') : '';
                 return (state === 'verified' || (inp && inp.value && inp.value.length > 0));
             """)

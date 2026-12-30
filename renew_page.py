@@ -191,12 +191,43 @@ def wait_for_dialog(driver):
     _wait(driver, lambda page: _visible(page, DIALOG), '续期确认弹窗未弹出')
 
 
+def _renewed_banner(page):
+    try:
+        text = page.find_element('tag name', 'body').text.lower()
+    except Exception:
+        return False
+    return 'your service has been renewed' in text or 'has been renewed' in text
+
+
 def wait_for_extension(driver, server_url, before, read_expiry):
-    def extended(page):
+    def outcome(page):
         if page.current_url.split('#')[0] != server_url or _visible(page, DIALOG):
             return False
         text = _english_page(page, details=True)
         after = read_expiry(text) if text else None
-        return after if after and after > before else False
+        if after and after > before:
+            return ('date', after)
+        if _renewed_banner(page):
+            return ('renewed', None)
+        return False
 
-    return _wait(driver, extended, '续期结果待确认：未在原服务器页面读到更晚的到期日', seconds=15)
+    result = _wait(driver, outcome, None, seconds=20)
+    if result and result[0] == 'date':
+        return result[1]
+    if result and result[0] == 'renewed':
+        try:
+            driver.set_page_load_timeout(25)
+            driver.get(server_url)
+        except Exception:
+            pass
+        for _ in range(12):
+            try:
+                text = _english_page(driver, details=True)
+                after = read_expiry(text) if text else None
+                if after and after > before:
+                    return after
+            except Exception:
+                pass
+            time.sleep(1)
+        raise PageError('平台已提示续期成功，但未读到新的到期日，请核对服务器页面')
+    raise PageError('续期结果待确认：未在原服务器页面读到更晚的到期日')

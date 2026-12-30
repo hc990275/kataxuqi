@@ -187,6 +187,27 @@ class ServerPageTests(unittest.TestCase):
         self.confirm.click.side_effect = lambda: setattr(self.body, 'text', 'Expiry 2027-01-01')
         self.assertTrue(self.check()['pending'])
 
+    def test_renewed_banner_reloads_expiry(self):
+        calls = {'n': 0}
+
+        def fake_get(url):
+            calls['n'] += 1
+            if calls['n'] >= 2:
+                self.body.text = 'Expiry 2027-01-01'
+
+        self.driver.get.side_effect = fake_get
+
+        def renewed():
+            self.controls[page.DIALOG] = []
+            self.controls[f':is({page.DIALOG}) button'] = []
+            self.body.text = 'Your service has been renewed.'
+
+        self.confirm.click.side_effect = renewed
+        result = self.check()
+        self.assertTrue(result['success'])
+        self.assertEqual(result['actual_expiry'], '2027年1月1日')
+        self.assertGreaterEqual(calls['n'], 2)
+
     def test_other_server_cannot_prove_renewal(self):
         def redirect():
             self.driver.current_url = app.SERVER_URL_TPL.format(server_id='43')
