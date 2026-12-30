@@ -1222,7 +1222,7 @@ def _page_screenshot(sb, safe_file, suffix):
 
 def _check_and_renew(sb, server_id, safe_file, result):
     if server_id:
-        sb.open(SERVER_URL_TPL.format(server_id=server_id))
+        sb.driver.get(SERVER_URL_TPL.format(server_id=server_id))
     else:
         english_page(sb.driver, details=False).click()
 
