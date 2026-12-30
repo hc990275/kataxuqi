@@ -1197,7 +1197,8 @@ def process_server_page(sb, server_id, safe_file, result):
         _check_and_renew(sb, server_id, safe_file, result)
     except PageError as exc:
         result['reason'] = str(exc)
-    except WebDriverException:
+    except Exception as exc:
+        print(f'[服务器] 页面操作异常: {type(exc).__name__}')
         result['reason'] = ('续期结果待确认：提交期间页面连接中断' if result.get('pending')
                             else '服务器页面读取或控件操作失败，未确认续期')
 
@@ -1220,12 +1221,13 @@ def _page_screenshot(sb, safe_file, suffix):
 
 
 def _check_and_renew(sb, server_id, safe_file, result):
-    driver = sb.driver
     if server_id:
         sb.open(SERVER_URL_TPL.format(server_id=server_id))
     else:
-        english_page(driver, details=False).click()
+        english_page(sb.driver, details=False).click()
 
+    # UC 重连或导航后 sb.driver 可能已更换，每次使用前重新获取。
+    driver = sb.driver
     body_text = english_page(driver, details=True)
     server_url = driver.current_url.split('#')[0]
     if server_id and urllib.parse.parse_qs(urlparse(server_url).query).get('id') != [server_id]:
@@ -1246,12 +1248,12 @@ def _check_and_renew(sb, server_id, safe_file, result):
         # 检查模态弹窗内的验证码 (Turnstile 或 ALTCHA)
         handle_altcha_in_modal(sb)
         handle_turnstile(sb, timeout=15)
-
+        driver = sb.driver
         _page_screenshot(sb, safe_file, 'modal_confirm')
         button = renew_button(driver, server_url, confirm=True)
         result['pending'] = True
         button.click()
-        after = wait_for_extension(driver, server_url, before, read_expiry)
+        after = wait_for_extension(sb.driver, server_url, before, read_expiry)
         result.update(success=True, is_skipped=False, pending=False, reason='续期成功',
                       actual_expiry=format_chinese_date(after.isoformat()),
                       days_left=(after - get_beijing_now_date().date()).days)

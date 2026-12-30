@@ -68,6 +68,20 @@ class ServerPageTests(unittest.TestCase):
         self.confirm.click.assert_called_once()
         self.controls['button'][0].click.assert_not_called()
 
+    def test_driver_is_refetched_after_open(self):
+        stale = self.sb.driver
+        fresh = Mock()
+        fresh.current_url = app.SERVER_URL_TPL.format(server_id='42')
+        fresh.find_element.side_effect = lambda by, tag: {'html': self.html, 'body': self.body}[tag]
+        fresh.find_elements.side_effect = lambda by, css: self.controls.get(css, [])
+        stale.current_url = 'about:blank'
+        stale.find_element.side_effect = AssertionError('stale driver used')
+        stale.find_elements.side_effect = AssertionError('stale driver used')
+        self.sb.open.side_effect = lambda url: setattr(self.sb, 'driver', fresh)
+        result = self.check()
+        self.assertTrue(result['success'])
+        self.sb.open.assert_called_once()
+
     def test_language_menu_and_english_recheck(self):
         self.html.get_attribute.side_effect = {'lang': 'zh-CN'}.get
         self.body.text = '到期时间\n2026年12月26日\n续期'
