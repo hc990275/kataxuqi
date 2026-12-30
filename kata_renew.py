@@ -20,10 +20,15 @@ import subprocess
 import base64
 import yaml
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 import urllib.parse
 from urllib.parse import quote, urlparse
 from typing import List, Dict, Optional, Tuple
+
+from selenium.common.exceptions import WebDriverException
+from renew_page import (
+    EXPIRY_LABEL, PageError, english_page, renew_button, wait_for_dialog, wait_for_extension,
+)
 
 import requests
 try:
@@ -183,36 +188,31 @@ def format_chinese_date(date_str: str) -> str:
     return clean_str
 
 
-def parse_expiry_days_left(date_str: str) -> Optional[int]:
-    if not date_str or not isinstance(date_str, str) or date_str in ("未知", "已校正"):
+def read_expiry(text: str) -> Optional[date]:
+    """只接受唯一的 Expiry 日期。日期缺失、无效或有歧义时不提交续期。"""
+    text = text.replace('\u00a0', ' ')
+    labels = list(EXPIRY_LABEL.finditer(text))
+    if len(labels) != 1:
         return None
-    clean_str = re.sub(r'\s*\(in\b.*$', '', date_str.strip(), flags=re.I).strip()
-
-    now_bj = get_beijing_now_date()
-    today_midnight = datetime(now_bj.year, now_bj.month, now_bj.day)
-
-    # 尝试匹配已转换的中文格式 YYYY年M月D日
-    m_cn = re.match(r'^(\d{4})年(\d{1,2})月(\d{1,2})日$', clean_str)
-    if m_cn:
-        y, m, d = int(m_cn.group(1)), int(m_cn.group(2)), int(m_cn.group(3))
-        try:
-            target_dt = datetime(y, m, d)
-            diff = (target_dt - today_midnight).days
-            return diff
-        except Exception:
-            return None
-
-    # 尝试 ISO 格式
-    m_iso = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})$', clean_str)
-    if m_iso:
-        y, m, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
-        try:
-            target_dt = datetime(y, m, d)
-            return (target_dt - today_midnight).days
-        except Exception:
-            return None
-
-    return None
+    match = re.match(
+        r'(\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日|'
+        r'(?:\d{1,2}[ \t]+[a-zA-Z]+|[a-zA-Z]+[ \t]+\d{1,2})(?:,?[ \t]+\d{4}|(?![ \t]+\d)))'
+        r'(?=\s|\(|$)', text[labels[0].end():])
+    if not match:
+        return None
+    raw = match.group(1).replace(',', '')
+    try:
+        expiry = datetime.strptime(format_chinese_date(raw), '%Y年%m月%d日').date()
+        # 页面有时省略年份。跨年时，12 月看到的 1 月属于下一年，反之亦然。
+        if not re.search(r'\d{4}', raw):
+            today = get_beijing_now_date().date()
+            if today.month == 12 and expiry.month == 1:
+                expiry = expiry.replace(year=today.year + 1)
+            elif today.month == 1 and expiry.month == 12:
+                expiry = expiry.replace(year=today.year - 1)
+        return expiry
+    except ValueError:
+        return None
 
 
 # ============================================================
@@ -1187,129 +1187,74 @@ def execute_account_flow(
             result["screenshot"] = path
             return result
 
-        # 5. 进入服务器页面
-        if server_id:
-            target_server_url = SERVER_URL_TPL.format(server_id=server_id)
-            print(f"[服务器] 通过 Server ID ({server_id}) 直接访问: {target_server_url}")
-            sb.open(target_server_url)
-            time.sleep(3)
-        else:
-            print("[服务器] 未指定 Server ID，寻找 'See' 链接进入...")
-            try:
-                sb.click('a:contains("See")')
-                time.sleep(3)
-            except Exception as e:
-                path = os.path.join(SCREENSHOT_DIR, f"{safe_file}_no_see_btn.png")
-                sb.save_screenshot(path)
-                result["reason"] = f"未找到服务器详情链接: {e}"
-                result["screenshot"] = path
-                return result
+        return process_server_page(sb, server_id, safe_file, result)
 
-        # 6. 读取服务器到期时间与状态
-        print("[服务器] 正在读取页面实际到期时间...")
-        body_text = sb.get_text("body") or ""
 
-        # 匹配到期时间
-        actual_expiry = None
-        m_exp = re.search(r'Expiry\s*[\n\r]*\s*([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}\s+[a-zA-Z]+(?:\s+[0-9]{4})?)', body_text, re.I)
-        if m_exp:
-            actual_expiry = format_chinese_date(m_exp.group(1).strip())
-            result["actual_expiry"] = actual_expiry
-            print(f"[服务器] 识别到实际 Expiry 到期时间: {actual_expiry}")
+def process_server_page(sb, server_id, safe_file, result):
+    # 页面不明确时不要重复提交，即使上一次确认没有返回结果。
+    result['retryable'] = False
+    try:
+        _check_and_renew(sb, server_id, safe_file, result)
+    except PageError as exc:
+        result['reason'] = str(exc)
+    except WebDriverException:
+        result['reason'] = ('续期结果待确认：提交期间页面连接中断' if result.get('pending')
+                            else '服务器页面读取或控件操作失败，未确认续期')
 
-        # 检查是否包含不能续期提示
-        is_not_time_yet = "you can't renew your server yet" in body_text.lower()
-        days_left = parse_expiry_days_left(actual_expiry)
-        result["days_left"] = days_left if days_left is not None else "未知"
+    if result['success']:
+        suffix = 'status' if result['is_skipped'] else 'renew_success'
+    else:
+        suffix = 'renew_unverified' if result.get('pending') else 'page_failed'
+    result['screenshot'] = _page_screenshot(sb, safe_file, suffix)
+    return result
 
-        # 判断是否无需续期（有效期充裕 > 1 天，或者明确提示不能续期）
-        is_safe_expiry = (days_left is not None and days_left > 1)
-        if is_not_time_yet or is_safe_expiry:
-            status_desc = "有效期充裕" if is_safe_expiry else "未到续期时间"
-            print(f"[智能决策] 账号 {safe_user}: {status_desc} (还剩 {result['days_left']} 天，到期: {actual_expiry})，自动校准并打卡。")
-            path = os.path.join(SCREENSHOT_DIR, f"{safe_file}_status.png")
-            sb.save_screenshot(path)
-            result["success"] = True
-            result["is_skipped"] = True
-            result["reason"] = status_desc
-            result["screenshot"] = path
-            return result
 
-        # 7. 临界状态：执行 Renew 续期按钮与确认弹窗
-        print(f"[续期] 账号 {safe_user} 临近到期 (还剩 {result['days_left']} 天)，正在执行续期...")
-        renew_clicked = False
-        try:
-            if sb.is_element_visible('button:contains("Renew")'):
-                sb.click('button:contains("Renew")')
-                renew_clicked = True
-                print("[续期] 已点击主界面 Renew 按钮，等待确认模态框...")
-                time.sleep(2)
-        except Exception as e:
-            print(f"[续期] 点击主界面 Renew 按钮异常: {e}")
+def _page_screenshot(sb, safe_file, suffix):
+    path = os.path.join(SCREENSHOT_DIR, f'{safe_file}_{suffix}.png')
+    try:
+        sb.save_screenshot(path)
+        return path
+    except (OSError, WebDriverException):
+        print('[截图] 保存失败，保留已核实的页面结果')
+        return None
 
-        if not renew_clicked:
-            path = os.path.join(SCREENSHOT_DIR, f"{safe_file}_renew_btn_not_found.png")
-            sb.save_screenshot(path)
-            result["reason"] = "未找到 Renew 按钮"
-            result["screenshot"] = path
-            return result
 
-        # 等待模态弹窗
-        modal_visible = False
-        for _ in range(8):
-            if sb.is_element_visible('.modal-content, [role="dialog"], div:contains("extend the life")'):
-                modal_visible = True
-                break
-            time.sleep(1)
+def _check_and_renew(sb, server_id, safe_file, result):
+    driver = sb.driver
+    if server_id:
+        sb.open(SERVER_URL_TPL.format(server_id=server_id))
+    else:
+        english_page(driver, details=False).click()
 
-        if not modal_visible:
-            path = os.path.join(SCREENSHOT_DIR, f"{safe_file}_modal_not_open.png")
-            sb.save_screenshot(path)
-            result["reason"] = "模态确认弹窗未弹出"
-            result["screenshot"] = path
-            return result
+    body_text = english_page(driver, details=True)
+    server_url = driver.current_url.split('#')[0]
+    if server_id and urllib.parse.parse_qs(urlparse(server_url).query).get('id') != [server_id]:
+        raise PageError('当前页面与指定的服务器不一致')
+    before = read_expiry(body_text)
+    if before is None:
+        raise PageError('无法确定唯一有效的 Expiry 到期日，未提交续期')
+    days_left = (before - get_beijing_now_date().date()).days
+    result.update(actual_expiry=format_chinese_date(before.isoformat()), days_left=days_left)
+    too_early = re.search(r"you (?:can['’]t|cannot) renew your server yet", body_text, re.I)
+    if days_left > 1 or too_early:
+        result.update(success=True, is_skipped=True,
+                      reason='有效期充裕' if days_left > 1 else '未到续期时间')
+    else:
+        renew_button(driver, server_url, confirm=False).click()
+        wait_for_dialog(driver)
 
         # 检查模态弹窗内的验证码 (Turnstile 或 ALTCHA)
         handle_altcha_in_modal(sb)
         handle_turnstile(sb, timeout=15)
 
-        # 截图模态框状态
-        path_modal = os.path.join(SCREENSHOT_DIR, f"{safe_file}_modal_confirm.png")
-        sb.save_screenshot(path_modal)
-
-        # 点击模态框内的确认 Renew 按钮
-        print("[续期] 点击模态框内部 Renew 确认按钮...")
-        try:
-            sb.execute_script("""
-                var modal = document.querySelector('.modal-content, [role="dialog"]');
-                if (modal) {
-                    var btns = Array.from(modal.querySelectorAll('button'));
-                    var rBtn = btns.find(b => b.textContent && b.textContent.includes('Renew'));
-                    if (rBtn) rBtn.click();
-                }
-            """)
-        except Exception:
-            sb.click('.modal-content button:contains("Renew")')
-
-        time.sleep(6)
-
-        # 重新读取续期后的到期时间
-        body_text_after = sb.get_text("body") or ""
-        m_exp_after = re.search(r'Expiry\s*[\n\r]*\s*([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}\s+[a-zA-Z]+(?:\s+[0-9]{4})?)', body_text_after, re.I)
-        if m_exp_after:
-            new_expiry = format_chinese_date(m_exp_after.group(1).strip())
-            result["actual_expiry"] = new_expiry
-            new_days = parse_expiry_days_left(new_expiry)
-            result["days_left"] = new_days if new_days is not None else "未知"
-            print(f"[续期] ✅ 续期成功！最新到期时间: {new_expiry} (还剩 {result['days_left']} 天)")
-
-        path_ok = os.path.join(SCREENSHOT_DIR, f"{safe_file}_renew_success.png")
-        sb.save_screenshot(path_ok)
-        result["success"] = True
-        result["is_skipped"] = False
-        result["reason"] = "续期成功"
-        result["screenshot"] = path_ok
-        return result
+        _page_screenshot(sb, safe_file, 'modal_confirm')
+        button = renew_button(driver, server_url, confirm=True)
+        result['pending'] = True
+        button.click()
+        after = wait_for_extension(driver, server_url, before, read_expiry)
+        result.update(success=True, is_skipped=False, pending=False, reason='续期成功',
+                      actual_expiry=format_chinese_date(after.isoformat()),
+                      days_left=(after - get_beijing_now_date().date()).days)
 
 
 # ============================================================
@@ -1344,6 +1289,7 @@ def main():
     skipped_count = 0
     failed_count  = 0
     failed_list   = []
+    pending_count = 0
 
     # 2. 遍历执行每个账号
     for idx, acc in enumerate(accounts, 1):
@@ -1415,14 +1361,20 @@ def main():
                 tg_send(msg, res.get("screenshot"))
                 break
 
+            if not res.get('retryable', True):
+                break
             print(f"[重试判断] 尝试 {attempt} 未成功: {res['reason']}")
 
         if not acc_done:
-            failed_count += 1
-            failed_list.append(username)
+            if res.get('pending'):
+                pending_count += 1
+            else:
+                failed_count += 1
+                failed_list.append(username)
+            reason = res['reason'] if not res.get('retryable', True) else '多次尝试均失败（登录或页面超时）'
             msg = (
                 f"❌ <b>[@s5gydl] {safe_user}</b>\n"
-                f"多次尝试均失败 (CF 验证或页面超时)\n"
+                f"{reason}\n"
                 f"🌐 节点: <code>{used_node}</code>"
             )
             print(msg)
@@ -1441,6 +1393,7 @@ def main():
         f"👥 总计账号: <b>{total}</b> 个\n"
         f"✅ 续期成功: <b>{success_count}</b> 个\n"
         f"🔄 校正跳过: <b>{skipped_count}</b> 个\n"
+        f"⏳ 结果待确认: <b>{pending_count}</b> 个\n"
         f"❌ 执行失败: <b>{failed_count}</b> 个\n"
         f"⏰ 执行时间: <code>{get_beijing_now_date().strftime('%Y-%m-%d %H:%M:%S')}</code>"
     )
@@ -1451,6 +1404,8 @@ def main():
     print(summary_msg)
     print("=" * 65)
     tg_send(summary_msg)
+    if failed_count or pending_count:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
