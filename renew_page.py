@@ -1,9 +1,10 @@
 """KataBump 登录后的语言、服务器详情及续期控件。"""
 
 import re
+import time
 from urllib.parse import urljoin, urlsplit
 
-from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+from selenium.common.exceptions import ElementClickInterceptedException, StaleElementReferenceException, TimeoutException
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 
@@ -133,7 +134,7 @@ def english_page(driver, *, details):
     def read(page):
         return _english_page(page, details)
 
-    initial = _wait(driver, read, None, seconds=3)
+    initial = _wait(driver, read, None, seconds=6)
     if initial:
         return initial
     marker = 'Expiry' if details else 'See'
@@ -167,6 +168,24 @@ def renew_button(driver, server_url, *, confirm):
         raise PageError('服务器页面已切换，停止本轮续期')
     return button
 
+
+
+def click_button(driver, element):
+    try:
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
+        time.sleep(0.4)
+    except Exception:
+        pass
+    for _ in range(2):
+        try:
+            element.click()
+            return
+        except ElementClickInterceptedException:
+            time.sleep(0.8)
+    try:
+        driver.execute_script("arguments[0].click();", element)
+    except Exception as exc:
+        raise PageError('按钮点击失败') from exc
 
 def wait_for_dialog(driver):
     _wait(driver, lambda page: _visible(page, DIALOG), '续期确认弹窗未弹出')

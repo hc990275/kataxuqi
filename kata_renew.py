@@ -27,7 +27,7 @@ from typing import List, Dict, Optional, Tuple
 
 from selenium.common.exceptions import WebDriverException
 from renew_page import (
-    EXPIRY_LABEL, PageError, english_page, renew_button, wait_for_dialog, wait_for_extension,
+    EXPIRY_LABEL, PageError, click_button, english_page, renew_button, wait_for_dialog, wait_for_extension,
 )
 
 import requests
@@ -1244,7 +1244,7 @@ def _check_and_renew(sb, server_id, safe_file, result):
         result.update(success=True, is_skipped=True,
                       reason='有效期充裕' if days_left > 1 else '未到续期时间')
     else:
-        renew_button(driver, server_url, confirm=False).click()
+        click_button(driver, renew_button(driver, server_url, confirm=False))
         wait_for_dialog(driver)
 
         # 检查模态弹窗内的验证码 (Turnstile 或 ALTCHA)
@@ -1254,7 +1254,7 @@ def _check_and_renew(sb, server_id, safe_file, result):
         _page_screenshot(sb, safe_file, 'modal_confirm')
         button = renew_button(driver, server_url, confirm=True)
         result['pending'] = True
-        button.click()
+        click_button(driver, button)
         after = wait_for_extension(sb.driver, server_url, before, read_expiry)
         result.update(success=True, is_skipped=False, pending=False, reason='续期成功',
                       actual_expiry=format_chinese_date(after.isoformat()),
