@@ -109,15 +109,19 @@ def _choose_english(driver):
     _click_language_item(driver, item)
 
 
+def _page_lang(driver):
+    return (driver.find_element('tag name', 'html').get_attribute('lang') or '').strip().lower()
+
+
 def _english_page(driver, details):
-    lang = (driver.find_element('tag name', 'html').get_attribute('lang') or '').strip().lower()
+    lang = _page_lang(driver)
     if lang and lang.replace('_', '-').split('-')[0] != 'en':
         return False
     if details:
         text = driver.find_element('tag name', 'body').text
         if re.search(r'(?m)^\s*(?:立即)?(?:续期|續期|续费|續費)\s*$', text):
             return False
-        return text if EXPIRY_LABEL.search(text) else False
+        return text if EXPIRY_LABEL.search(text) else None
     links = [a for a in _visible(driver, 'a') if a.text.strip().lower() == 'see']
     if len(links) > 1:
         raise PageError('找到多个 See 链接，请指定 serverId')
@@ -132,9 +136,13 @@ def english_page(driver, *, details):
     initial = _wait(driver, read, None, seconds=3)
     if initial:
         return initial
+    marker = 'Expiry' if details else 'See'
+    lang = _page_lang(driver)
+    if lang and lang.replace('_', '-').split('-')[0] == 'en':
+        hint = '服务器页面可能已删除或不存在' if details else '可能没有服务器'
+        raise PageError(f'页面已是英文，但未找到 {marker}（{hint}）')
     print('[语言] 未确认英文页面，检查站内 English 选项')
     _choose_english(driver)
-    marker = 'Expiry' if details else 'See'
     verified = _wait(driver, read, f'切换 English 后未能确认英文页面，缺少 {marker} 或网页语言不符')
     print(f'[语言] 切换后已确认英文标识 {marker}')
     return verified

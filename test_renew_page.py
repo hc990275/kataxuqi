@@ -100,12 +100,20 @@ class ServerPageTests(unittest.TestCase):
         english.click.assert_called_once()
 
     def test_missing_or_ineffective_language_switch(self):
+        self.html.get_attribute.side_effect = {'lang': 'zh-CN'}.get
         self.body.text = '到期时间 2026年12月26日\n续期'
         self.assertIn('语言菜单', self.check()['reason'])
         english = element('English', href='/language/en')
         self.controls[page.LANGUAGE_OPTIONS] = [english]
         self.assertIn('切换 English 后', self.check()['reason'])
         english.click.assert_called_once()
+        self.main.click.assert_not_called()
+
+    def test_english_page_without_expiry_reports_marker(self):
+        self.body.text = 'Welcome to the dashboard'
+        result = self.check()
+        self.assertFalse(result['success'])
+        self.assertIn('未找到 Expiry', result['reason'])
         self.main.click.assert_not_called()
 
     def test_unrelated_english_link_is_rejected(self):
