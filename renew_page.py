@@ -192,42 +192,66 @@ def wait_for_dialog(driver):
 
 
 def _renewed_banner(page):
-    try:
-        text = page.find_element('tag name', 'body').text.lower()
-    except Exception:
-        return False
-    return 'your service has been renewed' in text or 'has been renewed' in text
+    text = page.find_element('tag name', 'body').text
+    return bool(re.search(r'\bhas\s+been\s+renewed\b', text, re.I))
 
 
 def wait_for_extension(driver, server_url, before, read_expiry):
-    def outcome(page):
-        if page.current_url.split('#')[0] != server_url or _visible(page, DIALOG):
+    """成功提示只触发复查。仅凭原服务器详情页上严格变晚的到期日确认续期。"""
+    issue = '未读到到期日'
+
+    def on_original_detail(page):
+        nonlocal issue
+        if page.current_url.partition('#')[0] != server_url:
+            issue = '详情页地址已变化'
+            return False
+        if _visible(page, DIALOG):
+            issue = '页面仍有弹窗'
+            return False
+        return True
+
+    def newer_expiry(page):
+        nonlocal issue
+        if not on_original_detail(page):
             return False
         text = _english_page(page, details=True)
         after = read_expiry(text) if text else None
-        if after and after > before:
-            return ('date', after)
-        if _renewed_banner(page):
-            return ('renewed', None)
+        if not after:
+            issue = '无法确认唯一有效的到期日'
+        elif after <= before:
+            issue = f'到期日未延长（{after.isoformat()}）'
+        elif on_original_detail(page):  # 读取正文期间也可能发生跳转。
+            return after
         return False
 
-    result = _wait(driver, outcome, None, seconds=20)
-    if result and result[0] == 'date':
-        return result[1]
-    if result and result[0] == 'renewed':
-        try:
-            driver.set_page_load_timeout(25)
-            driver.get(server_url)
-        except Exception:
-            pass
-        for _ in range(12):
+    def outcome(page):
+        after = newer_expiry(page)
+        if after:
+            return after, False
+        # 回执可能带额外查询参数，或出现在弹窗消失之前。
+        if _renewed_banner(page):
+            return None, True
+        return False
+
+    after, banner = _wait(driver, outcome, None, seconds=20) or (None, False)
+    if after:
+        return after
+
+    hint = '平台已提示续期成功' if banner else '未捕获成功提示'
+    print(f'[续期] {hint}，{issue}，重新读取原服务器详情')
+    # 只 GET 提交前保存的详情地址，避免刷新提交页时重放表单。
+    old_timeout = driver.timeouts.page_load
+    driver.set_page_load_timeout(25)
+    try:
+        for _ in range(2):
             try:
-                text = _english_page(driver, details=True)
-                after = read_expiry(text) if text else None
-                if after and after > before:
-                    return after
-            except Exception:
-                pass
-            time.sleep(1)
-        raise PageError('平台已提示续期成功，但未读到新的到期日，请核对服务器页面')
-    raise PageError('续期结果待确认：未在原服务器页面读到更晚的到期日')
+                driver.get(server_url)
+            except TimeoutException:
+                issue = '读取原服务器详情超时'
+                continue
+            after = _wait(driver, newer_expiry, None, seconds=6)
+            if after:
+                return after
+    finally:
+        driver.set_page_load_timeout(old_timeout)
+    raise PageError(f'续期结果待确认：{hint}，复查原服务器时{issue}')

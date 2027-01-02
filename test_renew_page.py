@@ -7,7 +7,7 @@ from contextlib import chdir
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.support.ui import WebDriverWait
@@ -32,6 +32,7 @@ class ServerPageTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(app, 'get_beijing_now_date', return_value=datetime(2026, 12, 25)))
         self.enterContext(patch.object(page, 'WebDriverWait', lambda driver, *a, **kw: WebDriverWait(driver, 0)))
+        self.enterContext(patch.object(page, 'time'))
         self.enterContext(patch.object(app, 'handle_altcha_in_modal'))
         self.enterContext(patch.object(app, 'handle_turnstile'))
         self.sb = Mock()
@@ -207,6 +208,79 @@ class ServerPageTests(unittest.TestCase):
         self.assertTrue(result['success'])
         self.assertEqual(result['actual_expiry'], '2027年1月1日')
         self.assertGreaterEqual(calls['n'], 2)
+
+    def test_banner_on_redirect_reopens_original_detail(self):
+        original = self.driver.current_url
+
+        def accepted():
+            self.driver.current_url = original + '&message=renewed'
+            self.finish('Your service has been renewed.\nExpiry 2026-12-26')
+
+        def visit(url):
+            if self.confirm.click.called:
+                self.driver.current_url = url
+                self.finish('Expiry 2026-12-30')
+
+        self.confirm.click.side_effect = accepted
+        self.driver.get.side_effect = visit
+        result = self.check()
+        self.assertTrue(result['success'])
+        self.assertEqual(result['actual_expiry'], '2026年12月30日')
+        self.assertEqual(self.driver.get.call_args_list, [call(original)] * 2)
+        self.confirm.click.assert_called_once()
+
+    def test_missing_banner_and_stale_first_recheck(self):
+        original = self.driver.current_url
+        self.confirm.click.side_effect = lambda: self.finish('Expiry 2026-12-26')
+
+        def visit(url):
+            if self.driver.get.call_count == 3:
+                self.finish('Expiry 2026-12-30')
+
+        self.driver.get.side_effect = visit
+        result = self.check()
+        self.assertEqual(result['actual_expiry'], '2026年12月30日')
+        self.assertTrue(result['success'])
+        self.assertEqual(self.driver.get.call_args_list, [call(original)] * 3)
+        self.main.click.assert_called_once()
+        self.confirm.click.assert_called_once()
+
+    def test_banner_is_not_proof_when_dialog_stays_open(self):
+        self.confirm.click.side_effect = lambda: setattr(
+            self.body, 'text', 'Your service has\nbeen renewed.\nExpiry 2026-12-30')
+        result = self.check()
+        self.assertIn('平台已提示续期成功', result['reason'])
+        self.assertTrue(result['pending'])
+        self.assertFalse(result['success'])
+        self.confirm.click.assert_called_once()
+
+    def test_banner_recheck_rejects_other_server(self):
+        self.confirm.click.side_effect = lambda: self.finish('Your service has been renewed.')
+
+        def visit(url):
+            if self.confirm.click.called:
+                self.driver.current_url = app.SERVER_URL_TPL.format(server_id='43')
+                self.finish('Expiry 2027-01-01')
+
+        self.driver.get.side_effect = visit
+        result = self.check()
+        self.assertTrue(result['pending'])
+        self.assertFalse(result['success'])
+        self.assertFalse(result['retryable'])
+        self.confirm.click.assert_called_once()
+        save, _ = self.run_account(result, failed=True)
+        save.assert_not_called()
+
+    def test_banner_with_unchanged_date_keeps_old_record(self):
+        self.confirm.click.side_effect = lambda: self.finish(
+            'Your service has been renewed.\nExpiry 2026-12-26')
+        result = self.check()
+        self.assertTrue(result['pending'])
+        self.assertFalse(result['success'])
+        self.assertLessEqual(self.driver.get.call_count, 3)
+        self.confirm.click.assert_called_once()
+        save, _ = self.run_account(result, failed=True)
+        save.assert_not_called()
 
     def test_other_server_cannot_prove_renewal(self):
         def redirect():
